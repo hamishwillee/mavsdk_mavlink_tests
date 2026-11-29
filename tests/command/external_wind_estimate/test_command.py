@@ -20,11 +20,14 @@ Parameter layout (development.xml)::
     param7  Empty                 (no MAVLink definition) -- COMMAND_INT's `z`  -- UNDEFINED (float in BOTH message types -- never int32)
 
 PX4 implementation (src/modules/ekf2/EKF2.cpp, VEHICLE_CMD_EXTERNAL_WIND_ESTIMATE
-handler) confirms this layout exactly: it reads only param1-4 and unconditionally
-returns ACCEPTED (or UNSUPPORTED if CONFIG_EKF2_WIND is compiled out — not the
-case for any SITL board) — params 5-7/x/y/z are never read, and params 1-4 are
-never range- or NaN-checked before being forwarded to
-Ekf::resetWindToExternalObservation() (src/modules/ekf2/EKF/wind.cpp).
+handler) confirms this layout exactly: it reads only param1-4 — params 5-7/x/y/z
+are never read. Before PX4 PR #28638 it unconditionally returned ACCEPTED (or
+UNSUPPORTED if CONFIG_EKF2_WIND is compiled out — not the case for any SITL
+board) and never range- or NaN-checked params 1-4 before forwarding them to
+Ekf::resetWindToExternalObservation() (src/modules/ekf2/EKF/wind.cpp). With
+that PR it returns DENIED for a non-finite or out-of-range speed/direction or a
+negative accuracy (NaN accuracies remain accepted), TEMPORARILY_REJECTED when
+not landed, and ACCEPTED otherwise.
 
 Reporting convention (CLAUDE.md § Mandatory common tests)
 -----------------------------------------------------------
@@ -161,9 +164,11 @@ SPEC = CommandSpec(
         int_x=INT32_MAX, int_y=INT32_MAX, int_z=None,
     ),
     params=[
-        ParamSpec(1, "Wind speed", defined=True),
+        # Speed and direction are mandatory: no fallback for NaN (unlike the
+        # accuracies, whose NaN sentinel is spec-documented as "unknown").
+        ParamSpec(1, "Wind speed", defined=True, sentinel_policy="deny_required"),
         ParamSpec(2, "Wind speed accuracy", defined=True),
-        ParamSpec(3, "Direction", defined=True),
+        ParamSpec(3, "Direction", defined=True, sentinel_policy="deny_required"),
         ParamSpec(4, "Direction accuracy", defined=True),
         ParamSpec(5, "Empty", defined=False,
                   reject_fail_reason=_PX4_NEVER_READS.format(slot=5, wire="x")),

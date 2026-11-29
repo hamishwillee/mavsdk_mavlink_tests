@@ -48,10 +48,14 @@ default:
 
 **Follow-up commits on the same branch** (from PR review, 2026-09-17), re-verified against a fresh build at HEAD `ae61d09f9a`:
 - `b4a5854c62` — re-sources the landed/in-air gate from `_control_status.flags.in_air` (an EKF-internal flag) to the `vehicle_land_detected` uORB topic directly (with a 3s staleness check), renaming the `resetWindToExternalObservation()` parameter to an explicit `vehicle_landed bool` passed in from `EKF2.cpp`. Behaviourally equivalent for this test suite's purposes — see the updated "Ground vs air" section below.
-- `73bcd5fb67` — gates `COMMAND_ACK` publication for this command (and its `SET_GPS_GLOBAL_ORIGIN`/`DO_SET_GLOBAL_ORIGIN` siblings) to only the primary EKF2 instance (`!_multi_mode || (_instance == 0)`) in a multi-EKF configuration, avoiding a second, redundant ACK from a non-primary instance.
+- `73bcd5fb67` — gates `COMMAND_ACK` publication for this command (and for `EXTERNAL_POSITION_ESTIMATE`; `SET_GPS_GLOBAL_ORIGIN`/`DO_SET_GLOBAL_ORIGIN` still ACK from every instance) to only the primary EKF2 instance (`!_multi_mode || (_instance == 0)`) in a multi-EKF configuration, avoiding a second, redundant ACK from a non-primary instance.
 - `ae61d09f9a` — pure `astyle` formatting fix (CI `check_format`), no behaviour change.
 
 Re-running the full Tier 1 + Tier 2 suite against this HEAD (single-EKF SIH, so the multi-EKF gating change is not exercised) reproduces the identical 18 PASS / 8 FAIL (compat) Tier 1 result and both Tier 2 tests PASS — see below for the one Tier 2 behavioural difference this HEAD introduces at the ACK level.
+
+The branch was later rebased and force-pushed; the four commits above are now `6c9e011344`, `864efc50d9`, `86f856294f` and `9979e65c78` on [PX4 PR #28638](https://github.com/PX4/PX4-Autopilot/pull/28638).
+
+**Parameter validation** (2026-11-29, `891ac8bfea`, same PR): EKF2 now ACKs `DENIED` for a non-finite or negative speed (param1), a non-finite direction (param3) or one outside 0–360°, and a negative accuracy (param2/param4). NaN accuracies stay accepted (spec: "NaN if unknown"). Before this, a NaN direction wrote NaN into the EKF wind state and a NaN or negative speed was clamped to 0, both ACKed `ACCEPTED`. To match, `SPEC` marks param1 and param3 `sentinel_policy="deny_required"`: speed and direction are mandatory, with no fallback for NaN. See [Tier 1 results at `891ac8bfea`](#tier-1-results-px4-mc-head-891ac8bfea-2026-11-29).
 
 ## Ground vs air — DOC DISCREPANCY
 
@@ -98,7 +102,37 @@ The air ACK changed from `ACCEPTED(0)` to `TEMPORARILY_REJECTED(1)` — a GCS ca
 
 Logs: `logs/command_external_wind_estimate_ground_px4_quadcopter_20260917_160432.log`, `logs/command_external_wind_estimate_air_px4_quadcopter_20260917_160512.log`.
 
+## Tier 1 results (PX4 MC HEAD `891ac8bfea`, 2026-11-29)
+
+Fix branch with parameter validation, SIH quadcopter. Test names are the current ones (the shared `Tier1CommandTestBase` names for the common checks). `test_hasLocation_rejects_command_long` and `test_float_params5_6_rejects_command_int` are NA (skipped): their trigger conditions don't apply to this command.
+
+| Test | Mock | PX4 MC | Pass case |
+|------|------|--------|-----------|
+| `test_command_ack_received` | PASS | PASS | ACKs (both message types) for a baseline, valid send |
+| `test_command_supported` | PASS | PASS | Not UNSUPPORTED for a baseline, valid send |
+| `test_exactly_one_ack` | PASS | PASS | Exactly one terminal ACK per send, per message type |
+| `test_frame_validation_survey` | INCONCLUSIVE | INCONCLUSIVE | Any MAV_FRAME returns UNSUPPORTED_MAV_FRAME(9) — observational |
+| `test_undefined_param_sentinel_accepted[param5/6/7]` | PASS | PASS | Accepted when param5/6/7 is sent its own sentinel |
+| `test_undefined_param_nonsentinel_rejected[param5/6/7]` | NA | FAIL (compat) | Rejected when param5/6/7 is sent a real value — PX4 never reads them |
+| `test_defined_param_sentinel_tolerated[param1]` | NA | PASS | **Denied** when Wind speed is NaN (mandatory, `deny_required`) |
+| `test_defined_param_sentinel_tolerated[param2]` | PASS | PASS | Not denied when Wind speed accuracy is NaN — spec-documented sentinel |
+| `test_defined_param_sentinel_tolerated[param3]` | NA | PASS | **Denied** when Direction is NaN (mandatory, `deny_required`) |
+| `test_defined_param_sentinel_tolerated[param4]` | PASS | PASS | Not denied when Direction accuracy is NaN — spec-documented sentinel |
+| `test_param1_nominal` / `test_param1_zero_boundary` | PASS | PASS | Not UNSUPPORTED at 8.0 / 0.0 m/s |
+| `test_param1_negative_denied` | NA | PASS | Denied at −1.0 m/s (below minValue) |
+| `test_param2_specific` | PASS | PASS | Not UNSUPPORTED at 1.5 m/s |
+| `test_param2_negative_denied` | NA | PASS | Denied at −1.0 |
+| `test_param3_nominal` / `_zero_boundary` / `_max_boundary` | PASS | PASS | Not UNSUPPORTED at 90 / 0 / 360 deg |
+| `test_param3_negative_denied` | NA | PASS | Denied at −10.0 deg (below minValue) |
+| `test_param3_over_max_denied` | NA | PASS | Denied at 370.0 deg (above maxValue) |
+| `test_param4_specific` | PASS | PASS | Not UNSUPPORTED at 5.0 deg |
+| `test_param4_negative_denied` | NA | PASS | Denied at −5.0 |
+
+pytest totals: PX4 MC 25 passed, 3 failed, 2 skipped (both Tier 2 tests included and PASS — ground `ACCEPTED`, air `TEMPORARILY_REJECTED`); Mock 16 passed, 14 skipped. The only remaining PX4 FAILs are the three undefined params 5–7, which EKF2 never reads. The two `deny_required` rows and the five range rows are FAIL (compat) against PX4 `main` until the PR merges.
+
 ## Tier 1 results (PX4 MC HEAD `793d308c53`, fix branch, and Mock — 2026-09-09)
+
+Superseded by the `891ac8bfea` table above; kept for history (test names as they were then).
 
 Pre-fix (`main` HEAD `c1808fb4`), `test_exactly_one_ack` was FAIL (compat) on PX4 (the dual-ACK race); every other row was identical pre/post-fix. `test_frame_validation_survey` is COMMAND_INT-only (COMMAND_LONG has no `frame` field) — result: **INCONCLUSIVE** on both Mock and PX4, all 22 `MAV_FRAME` values ACKed, none returned `UNSUPPORTED_MAV_FRAME(9)` — expected, since EKF2's handler never reads `frame` at all.
 
